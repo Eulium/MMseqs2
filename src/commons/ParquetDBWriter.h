@@ -5,7 +5,7 @@
 #include "TranslateNucl.h"
 #include "Orf.h"
 #include "DBReader.h"
-#include <carquet/include/carquet/carquet.h>
+#include "mmparquet.h"
 #include <functional>
 
 class ParquetDBWriter : public MemoryTracker{
@@ -35,7 +35,7 @@ public:
         SORT_MODE_SPILLSORT = 3
     };
 
-    enum ColumnType { COL_INT8, COL_UINT8, COL_INT16, COL_INT32, COL_INT64, COL_FLOAT, COL_DOUBLE, COL_STRING };
+    enum ColumnType { COL_INT8, COL_UINT8, COL_INT16, COL_INT32, COL_INT64, COL_FLOAT, COL_DOUBLE, COL_STRING, COL_UINT32 };
     struct ColumnSpec {
         std::string name;
         ColumnType type;
@@ -46,7 +46,7 @@ public:
     static LineLayout detectLineLayout(DBReader<DBKeyType>& reader, const int thread_idx = 0);
 
     struct WriterOptions {
-        int compression = CARQUET_COMPRESSION_ZSTD;
+        int compression = mmparquet::COMPRESSION_ZSTD;
         int compressionLevel = 3;
         size_t rowGroupSize = 128 * 1024 * 1024;
     };
@@ -70,7 +70,6 @@ public:
     void init(const char* resultFile, const std::vector<ColumnSpec>& specs);
     void setDbtype(const int dbtype) { this->dbtype = dbtype & ~(1 << 31); }
     ~ParquetDBWriter();
-    void checkStatus(const std::string& message);
     void writeCell(const char* s, const size_t n, const int record_num);
     void writeCell(const std::string& record_value, const int record_num);
     void writeCell(const double& record_value, const int record_num);
@@ -85,73 +84,11 @@ public:
                         bool translateSequence, const TranslateNucl &translateNucl);
     void endRow();
     size_t getRowsWritten() const { return rowsWritten; }
-    void flush();
-    static const size_t DEFAULT_FLUSH_BYTES = 8 * 1024 * 1024;
+    // values go straight into the pages of the parquet writer, there is nothing to flush
+    void flush() {}
     void close();
 private:
-    // all values of a batch are stored back to back in one arena, avoiding a heap allocation
-    // and the std::string overhead per value; byte arrays are built at finalize, once the arena no longer moves
-    struct StringColumn {
-        std::vector<char> arena;
-        std::vector<size_t> offsets;
-        std::vector<carquet_byte_array_t> values;
-
-        void add(const char* s, size_t len) {
-            offsets.push_back(arena.size());
-            if (arena.size() + len > arena.capacity() && len > arena.size()) {
-                arena.reserve(arena.size() + len);
-            }
-            arena.insert(arena.end(), s, s + len);
-        }
-
-        // build a value char by char with append()
-        void startValue() {
-            offsets.push_back(arena.size());
-        }
-
-        void append(char c) {
-            arena.push_back(c);
-        }
-
-        void finalize(){
-            values.clear();
-            values.reserve(offsets.size());
-            uint8_t* base = reinterpret_cast<uint8_t*>(arena.data());
-            for (size_t i = 0; i < offsets.size(); i++){
-                const size_t end = (i + 1 < offsets.size()) ? offsets[i + 1] : arena.size();
-                values.push_back(carquet_byte_array_t{base + offsets[i], static_cast<int32_t>(end - offsets[i])});
-            }
-        }
-
-        void clear(size_t maxKeepBytes) {
-            values.clear();
-            offsets.clear();
-            arena.clear();
-            if (arena.capacity() > maxKeepBytes) {
-                std::vector<char>().swap(arena);
-                std::vector<carquet_byte_array_t>().swap(values);
-                std::vector<size_t>().swap(offsets);
-            }
-        }
-    };
-
-    struct Column {
-        carquet_physical_type type;
-        std::vector<int32_t> i32;
-        std::vector<int64_t> i64;
-        std::vector<float> f32;
-        std::vector<double> f64;
-        StringColumn str;
-        explicit Column(carquet_physical_type type) : type(type) {}
-    };
-
-    carquet_status_t status = CARQUET_OK;
-    carquet_schema_t* schema = NULL;
-    carquet_writer_t* writer = NULL;
-    std::vector<Column> record_batch;
-    size_t pending_bytes = 0;
-    size_t pending_rows = 0;
-    size_t flush_bytes = DEFAULT_FLUSH_BYTES;
+    mmparquet::Writer writer;
     int dbtype = -1;
     size_t rowsWritten = 0;
     WriterOptions writerOptions;
@@ -159,12 +96,9 @@ private:
     std::vector<ColumnType> columnTypes;
     DBKeyType currentKey = 0;
 
-    void addSpecColumn(const ColumnSpec& spec);
     static unsigned int detectTaxonomyColumns(const char* entry, size_t& extraColumns);
     static ColumnSpec outcodeSpec(const int outcode);
-    void addColumn(const char* name, carquet_physical_type type, const carquet_logical_type_t* logical);
-    void openWriter(const char* resultFile);
-    void writeColumn(int column_number);
+    void checkWriter(const char* message);
 };
 
 #endif

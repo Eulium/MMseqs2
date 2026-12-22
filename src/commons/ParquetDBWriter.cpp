@@ -24,19 +24,15 @@
 #endif
 
 
-#include <carquet/include/carquet/carquet.h>
-const size_t ParquetDBWriter::DEFAULT_FLUSH_BYTES;
-
-
-void ParquetDBWriter::checkStatus(const std::string& message){
-    if (status != carquet_status_t::CARQUET_OK){
-        Debug(Debug::ERROR) << message << "\n";
+void ParquetDBWriter::checkWriter(const char* message){
+    if (writer.ok() == false){
+        Debug(Debug::ERROR) << message << ": " << writer.error() << "\n";
         EXIT(EXIT_FAILURE);
     }
 }
 
 ParquetDBWriter::~ParquetDBWriter(){
-    if (writer != NULL){
+    if (writer.isOpen()){
         close();
     }
 }
@@ -50,66 +46,46 @@ void ParquetDBWriter::init(const char* resultFile,const std::vector<int>& outcod
 };
 
 void ParquetDBWriter::init(const char* resultFile, const std::vector<ColumnSpec>& specs){
-    carquet_error_t err = CARQUET_ERROR_INIT;
-    schema = carquet_schema_create(&err);
-    if (!schema) {
-        status = CARQUET_ERROR_INTERNAL;
-        checkStatus("Schema initialisation error");
-    }
-
-    record_batch.clear();
-    columnNames.clear();
-    columnTypes.clear();
-    for (size_t i = 0; i < specs.size(); i++){
-        addSpecColumn(specs[i]);
-        checkStatus("Adding column " + specs[i].name + " to schema failed");
-    }
-    openWriter(resultFile);
-}
-
-void ParquetDBWriter::openWriter(const char* resultFile){
-    carquet_writer_options_t opts;
-    carquet_writer_options_init(&opts);
-    opts.compression = static_cast<carquet_compression_t>(writerOptions.compression);
-    opts.compression_level = writerOptions.compressionLevel;
-    opts.row_group_size = static_cast<int64_t>(writerOptions.rowGroupSize);
-    opts.page_size = 1024 * 1024;
-    opts.max_rows_per_page = 20000;
-    opts.write_statistics = true;
-    opts.write_crc = true;
-    opts.write_page_index = true;
-    opts.write_bloom_filters = true;
-    opts.dictionary_encoding = CARQUET_ENCODING_PLAIN;
-    opts.created_by = "MMseqs parquet writer";
-
-    carquet_error_t err = CARQUET_ERROR_INIT;
-    writer = carquet_writer_create(resultFile, schema, &opts, &err);
-    carquet_schema_free(schema);
-    if (!writer) {
-        status = CARQUET_ERROR_INTERNAL;
-        checkStatus("Writer initialisation error");
-    }
-
-    // statistics (min, max, row count), only keep for columns that are usually queried
+    // statistics (min, max), only kept for columns that are usually queried
     static const char* statsColumns[] = {"key", "query", "target", "representative", "member", "score", "seqId",
                                          "evalue", "bits", "fident", "pident", "prefScore", "taxid", "accession"};
-    for (size_t c = 0; c < columnNames.size(); c++) {
-        const std::string& name = columnNames[c];
-        const int32_t column = static_cast<int32_t>(c);
-        if (std::find(std::begin(statsColumns), std::end(statsColumns), name) == std::end(statsColumns)) {
-            status = carquet_writer_set_column_statistics(writer, column, false);
-            checkStatus("Disabling statistics failed");
-        }
+    static const mmparquet::Type types[] = {mmparquet::TYPE_INT8, mmparquet::TYPE_UINT8, mmparquet::TYPE_INT16,
+                                            mmparquet::TYPE_INT32, mmparquet::TYPE_INT64, mmparquet::TYPE_FLOAT,
+                                            mmparquet::TYPE_DOUBLE, mmparquet::TYPE_STRING, mmparquet::TYPE_UINT32};
+    columnNames.clear();
+    columnTypes.clear();
+    std::vector<mmparquet::ColumnSpec> columns;
+    for (size_t c = 0; c < specs.size(); c++){
+        const std::string& name = specs[c].name;
+        const bool statistics = std::find(std::begin(statsColumns), std::end(statsColumns), name) != std::end(statsColumns);
         // bloom filters only on query and target
-        status = carquet_writer_set_column_bloom_filter_options(writer, column, name == "query" || name == "target", 0, 0.0);
-        checkStatus("Setting the bloom filter of a column failed");
-        // entry key delta encoding
-        const bool keyColumnDelta = c == 0 && columnTypes[c] == COL_INT64
+        const bool bloom = (name == "query" || name == "target");
+        // the entry key column is sorted: delta encoding
+        const bool keyColumnDelta = c == 0 && specs[c].type == COL_INT64
                                     && (name == "key" || name == "query" || name == "representative");
-        status = carquet_writer_set_column_encoding(writer, column, keyColumnDelta ? CARQUET_ENCODING_DELTA_BINARY_PACKED
-                                                                                   : CARQUET_ENCODING_PLAIN);
-        checkStatus("Setting the column encoding failed");
+        columns.push_back(mmparquet::ColumnSpec(name, types[specs[c].type],
+                                                keyColumnDelta ? mmparquet::ENCODING_DELTA : mmparquet::ENCODING_PLAIN,
+                                                statistics, bloom));
+        columnNames.push_back(name);
+        columnTypes.push_back(specs[c].type);
     }
+
+    mmparquet::WriterOptions opts;
+    opts.compression = static_cast<mmparquet::Compression>(writerOptions.compression);
+    opts.compressionLevel = writerOptions.compressionLevel;
+    opts.rowGroupSize = writerOptions.rowGroupSize;
+    opts.pageSize = 1024 * 1024;
+    opts.maxRowsPerPage = 20000;
+    opts.pageChecksum = true;
+    opts.pageIndex = true;
+    // Upper bound of a bloom filter (per filtered column and row group), the filter shrinks to fit
+    // the number of distinct values. A larger bound gives better filters for row groups with more
+    // than ~100k distinct values, but costs file size and cache misses while writing.
+    opts.bloomFilterMaxBytes = 128 * 1024;
+    opts.createdBy = "MMseqs parquet writer";
+    rowsWritten = 0;
+    writer.open(resultFile, columns, opts);
+    checkWriter("Writer initialisation error");
 }
 
 bool ParquetDBWriter::isLineBased(const int dbtype){
@@ -192,35 +168,6 @@ std::vector<ParquetDBWriter::ColumnSpec> ParquetDBWriter::dbTypeColumns(const in
     return c;
 }
 
-void ParquetDBWriter::addColumn(const char* name, carquet_physical_type type, const carquet_logical_type_t* logical){
-    status = carquet_schema_add_column(schema, name, type, logical, CARQUET_REPETITION_REQUIRED, 0, 0);
-    record_batch.push_back(Column(type));
-}
-
-void ParquetDBWriter::addSpecColumn(const ColumnSpec& spec){
-    carquet_logical_type_t string_type = {};
-    string_type.id = CARQUET_LOGICAL_STRING;
-    carquet_logical_type_t int_type = {};
-    int_type.id = CARQUET_LOGICAL_INTEGER;
-    int_type.params.integer.is_signed = true;
-    switch (spec.type) {
-        case COL_INT8:   int_type.params.integer.bit_width = 8;  addColumn(spec.name.c_str(), CARQUET_PHYSICAL_INT32, &int_type); break;
-        case COL_INT16:  int_type.params.integer.bit_width = 16; addColumn(spec.name.c_str(), CARQUET_PHYSICAL_INT32, &int_type); break;
-        case COL_UINT8:
-            int_type.params.integer.bit_width = 8;
-            int_type.params.integer.is_signed = false;
-            addColumn(spec.name.c_str(), CARQUET_PHYSICAL_INT32, &int_type);
-            break;
-        case COL_INT32:  addColumn(spec.name.c_str(), CARQUET_PHYSICAL_INT32, NULL); break;
-        case COL_INT64:  addColumn(spec.name.c_str(), CARQUET_PHYSICAL_INT64, NULL); break;
-        case COL_FLOAT:  addColumn(spec.name.c_str(), CARQUET_PHYSICAL_FLOAT, NULL); break;
-        case COL_DOUBLE: addColumn(spec.name.c_str(), CARQUET_PHYSICAL_DOUBLE, NULL); break;
-        case COL_STRING: addColumn(spec.name.c_str(), CARQUET_PHYSICAL_BYTE_ARRAY, &string_type); break;
-    }
-    columnNames.push_back(spec.name);
-    columnTypes.push_back(spec.type);
-}
-
 ParquetDBWriter::ColumnSpec ParquetDBWriter::outcodeSpec(const int outcode){
     switch (outcode) {
         case Parameters::OUTFMT_QUERY:     return ColumnSpec{"query",     COL_STRING};
@@ -246,7 +193,7 @@ ParquetDBWriter::ColumnSpec ParquetDBWriter::outcodeSpec(const int outcode){
         case Parameters::OUTFMT_THEADER:   return ColumnSpec{"theader",   COL_STRING};
         case Parameters::OUTFMT_QALN:      return ColumnSpec{"qaln",      COL_STRING};
         case Parameters::OUTFMT_TALN:      return ColumnSpec{"taln",      COL_STRING};
-        case Parameters::OUTFMT_MISMATCH:  return ColumnSpec{"mismatch",  COL_INT32};
+        case Parameters::OUTFMT_MISMATCH:  return ColumnSpec{"mismatch",  COL_UINT32};
         case Parameters::OUTFMT_QCOV:      return ColumnSpec{"qcov",      COL_FLOAT};
         case Parameters::OUTFMT_TCOV:      return ColumnSpec{"tcov",      COL_FLOAT};
         case Parameters::OUTFMT_QSET:      return ColumnSpec{"qset",      COL_STRING};
@@ -273,10 +220,9 @@ ParquetDBWriter::ColumnSpec ParquetDBWriter::outcodeSpec(const int outcode){
 void ParquetDBWriter::addSeqBasedOnAln(const int record_num, const char *seq, unsigned int offset,
                         const std::string &bt, bool reverse, bool isReverseStrand,
                         bool translateSequence, const TranslateNucl &translateNucl) {
-    StringColumn* carbyte_pointer = &record_batch[record_num].str;
-    // write directly into the column arena instead of a temporary string
-    const size_t startSize = carbyte_pointer->arena.size();
-    carbyte_pointer->startValue();
+    // the value is built in place in the page buffer of the column, it is at most bt.size() long
+    char* out = writer.beginString(record_num, bt.size());
+    size_t n = 0;
     unsigned int seqPos = 0;
     char codon[3];
     for (uint32_t i = 0; i < bt.size(); ++i) {
@@ -289,125 +235,73 @@ void ParquetDBWriter::addSeqBasedOnAln(const int record_num, const char *seq, un
         }
         switch (bt[i]) {
             case 'M':
-                carbyte_pointer->append(seqChar);
+                out[n++] = seqChar;
                 seqPos += (translateSequence) ?  3 : 1;
                 break;
             case 'I':
                 if (reverse == true) {
-                    carbyte_pointer->append('-');
+                    out[n++] = '-';
                 } else {
-                    carbyte_pointer->append(seqChar);
+                    out[n++] = seqChar;
                     seqPos += (translateSequence) ?  3 : 1;
                 }
                 break;
             case 'D':
                 if (reverse == true) {
-                    carbyte_pointer->append(seqChar);
+                    out[n++] = seqChar;
                     seqPos += (translateSequence) ?  3 : 1;
                 } else {
-                    carbyte_pointer->append('-');
+                    out[n++] = '-';
                 }
                 break;
         }
     }
-    pending_bytes += carbyte_pointer->arena.size() - startSize;
+    writer.endString(record_num, n);
 }
 
 
 void ParquetDBWriter::writeCell(const char* s, const size_t n, const int record_num){
-    record_batch[record_num].str.add(s, n);
-    pending_bytes += n;
+    writer.addString(record_num, s, n);
 }
 
 void ParquetDBWriter::writeCell(const std::string& record_value, const int record_num){
-    writeCell(record_value.data(), record_value.size(), record_num);
+    writer.addString(record_num, record_value.data(), record_value.size());
 }
 
 void ParquetDBWriter::writeCell(const double& record_value, const int record_num){
-    record_batch[record_num].f64.push_back(record_value);
-    pending_bytes += sizeof(double);
+    writer.addDouble(record_num, record_value);
 }
 
 void ParquetDBWriter::writeCell(const int& record_value, const int record_num){
-    record_batch[record_num].i32.push_back(record_value);
-    pending_bytes += sizeof(int32_t);
+    writer.addInt32(record_num, record_value);
 }
 
 void ParquetDBWriter::writeCell(const int64_t& record_value, const int record_num){
-    record_batch[record_num].i64.push_back(record_value);
-    pending_bytes += sizeof(int64_t);
+    writer.addInt64(record_num, record_value);
 }
 
 void ParquetDBWriter::writeCell(const float& record_value, const int record_num){
-    record_batch[record_num].f32.push_back(record_value);
-    pending_bytes += sizeof(float);
-}
-
-
-
-void ParquetDBWriter::writeColumn(int column_number){
-    Column& col = record_batch[column_number];
-    const void* values = NULL;
-    size_t count = 0;
-    switch (col.type){
-        case CARQUET_PHYSICAL_BYTE_ARRAY:
-            col.str.finalize();
-            values = col.str.values.data(); count = col.str.values.size(); break;
-        case CARQUET_PHYSICAL_DOUBLE: values = col.f64.data(); count = col.f64.size(); break;
-        case CARQUET_PHYSICAL_INT32:  values = col.i32.data(); count = col.i32.size(); break;
-        case CARQUET_PHYSICAL_INT64:  values = col.i64.data(); count = col.i64.size(); break;
-        case CARQUET_PHYSICAL_FLOAT:  values = col.f32.data(); count = col.f32.size(); break;
-        default: break;
-    }
-    status = (values == NULL) ? CARQUET_ERROR_INTERNAL
-                              : carquet_writer_write_batch(writer, column_number, values, static_cast<int64_t>(count), NULL, NULL);
-    checkStatus("Column write" + std::to_string(column_number) + "error");
+    writer.addFloat(record_num, record_value);
 }
 
 void ParquetDBWriter::endRow(){
-    pending_rows++;
     rowsWritten++;
-    if (pending_bytes >= flush_bytes) {
-        flush();
-    }
-}
-
-void ParquetDBWriter::flush(){
-    if (pending_rows == 0 && pending_bytes == 0) {
-        return;
-    }
-    for(size_t i = 0; i < record_batch.size(); i++){
-        writeColumn(i);
-    }
-    for (Column& col : record_batch) {
-        col.i32.clear();
-        col.i64.clear();
-        col.f32.clear();
-        col.f64.clear();
-        col.str.clear(2 * flush_bytes);
-    }
-    pending_bytes = 0;
-    pending_rows = 0;
 }
 
 void ParquetDBWriter::close(){
-    if (writer == NULL){
+    if (writer.isOpen() == false){
         Debug(Debug::WARNING) << "Writer already closed" << "\n";
         return;
     }
-    flush();
     if (dbtype >= 0) {
-        status = carquet_writer_add_metadata(writer, DBTYPE_METADATA_KEY, SSTR(dbtype).c_str());
-        checkStatus("Adding the dbtype metadata failed");
+        writer.setMetadata(DBTYPE_METADATA_KEY, SSTR(dbtype));
     }
-    // close releases the writer, also when it fails
-    status = carquet_writer_close(writer);
-    writer = NULL;
-    checkStatus("Closing parquet writer failed");
+    writer.close();
+    checkWriter("Closing parquet writer failed");
 }
 
 ParquetDBWriter::WriterOptions ParquetDBWriter::writerOptionsFromParameters(const Parameters& par){
-    static const int codecs[] = {CARQUET_COMPRESSION_UNCOMPRESSED, CARQUET_COMPRESSION_ZSTD, CARQUET_COMPRESSION_SNAPPY, CARQUET_COMPRESSION_GZIP};
+    static const int codecs[] = {mmparquet::COMPRESSION_NONE, mmparquet::COMPRESSION_ZSTD, mmparquet::COMPRESSION_SNAPPY, mmparquet::COMPRESSION_GZIP};
     WriterOptions options;
     options.compression = codecs[par.parquetCompression];
     options.compressionLevel = par.parquetCompressionLevel;
@@ -443,7 +337,6 @@ void ParquetDBWriter::validateParameters(const Parameters& par){
 
 void ParquetDBWriter::setWriterOptions(const WriterOptions& options){
     writerOptions = options;
-    flush_bytes = std::min<size_t>(DEFAULT_FLUSH_BYTES, options.rowGroupSize);
 }
 
 static std::vector<std::pair<const char*, const char*>> firstLineFields(const char* entry){
@@ -619,6 +512,7 @@ void ParquetDBWriter::writeField(const int column, const char* s, const size_t n
         case COL_INT16:  ok = parseInteger(s, n, INT16_MIN, INT16_MAX, i); if (ok) writeCell(static_cast<int>(i), column); break;
         case COL_INT32:  ok = parseInteger(s, n, INT32_MIN, INT32_MAX, i); if (ok) writeCell(static_cast<int>(i), column); break;
         case COL_INT64:  ok = parseInteger(s, n, INT64_MIN, INT64_MAX, i); if (ok) writeCell(i, column); break;
+        case COL_UINT32: ok = parseInteger(s, n, 0, UINT32_MAX, i);         if (ok) writeCell(static_cast<int>(static_cast<uint32_t>(i)), column); break;
         case COL_FLOAT:  { float v = 0;  ok = parseFloating(s, n, v); if (ok) writeCell(v, column); break; }
         case COL_DOUBLE: { double v = 0; ok = parseFloating(s, n, v); if (ok) writeCell(v, column); break; }
         case COL_STRING:
@@ -633,22 +527,57 @@ void ParquetDBWriter::writeField(const int column, const char* s, const size_t n
 }
 
 void ParquetDBWriter::writeFields(const char* start, const char* end, const int firstColumn, const DBKeyType key){
+    // value range of the integer column types, indexed by ColumnType
+    static const int64_t lowest[] = {INT8_MIN, 0, INT16_MIN, INT32_MIN, INT64_MIN};
+    static const int64_t highest[] = {INT8_MAX, UINT8_MAX, INT16_MAX, INT32_MAX, INT64_MAX};
     currentKey = key;
     const int columns = static_cast<int>(columnTypes.size());
     int col = firstColumn;
     if (start < end) {
         const char* field = start;
-        for (const char* p = start; ; p++) {
-            if (p == end || *p == '\t') {
+        while (true) {
+            const char* p = field;
+            bool done = false;
+            if (col < columns) {
+                const ColumnType type = columnTypes[col];
+                if (type <= COL_INT64) {
+                    // integers are parsed while the end of the field is searched (one pass)
+                    const bool negative = (p < end && *p == '-');
+                    p += negative;
+                    const char* digits = p;
+                    uint64_t v = 0;
+                    while (p < end && static_cast<unsigned int>(*p - '0') <= 9) {
+                        v = v * 10 + static_cast<unsigned int>(*p - '0');
+                        p++;
+                    }
+                    const size_t n = p - digits;
+                    const int64_t value = negative ? static_cast<int64_t>(0 - v) : static_cast<int64_t>(v);
+                    if ((p == end || *p == '\t') && n > 0 && n <= 19 && v <= static_cast<uint64_t>(INT64_MAX) + negative
+                        && value >= lowest[type] && value <= highest[type]) {
+                        if (type == COL_INT64) {
+                            writer.addInt64(col, value);
+                        } else {
+                            writer.addInt32(col, static_cast<int32_t>(value));
+                        }
+                        done = true;
+                    } else {
+                        p = field;
+                    }
+                }
+            }
+            if (done == false) {
+                const void* tab = memchr(p, '\t', end - p);
+                p = (tab != NULL) ? static_cast<const char*>(tab) : end;
                 if (col < columns) {
+                    // strings and floating point numbers, and the error message of a bad integer
                     writeField(col, field, p - field);
                 }
-                col++;
-                if (p == end) {
-                    break;
-                }
-                field = p + 1;
             }
+            col++;
+            if (p == end) {
+                break;
+            }
+            field = p + 1;
         }
     }
     if (col != columns) {
@@ -710,6 +639,7 @@ const char* ParquetDBWriter::columnTypeName(const ColumnType type){
         case COL_FLOAT:  return "float";
         case COL_DOUBLE: return "double";
         case COL_STRING: return "string";
+        case COL_UINT32: return "uint32";
     }
     return "unknown";
 }
