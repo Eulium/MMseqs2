@@ -367,27 +367,6 @@ add_subdirectory(lib/microtar)
 include_directories(lib/tantan)
 add_subdirectory(lib/tantan)
 
-# carquet
-# brotli is off by default: linking the system libbrotlienc/libbrotlidec fails 
-set(CARQUET_ENABLE_BROTLI OFF CACHE BOOL "Build the BROTLI codec of carquet (needs libbrotli)")
-# lz4 is off: a system liblz4 would be linked dynamically (static builds), otherwise it is fetched at configure time;
-# CARQUET_ENABLE_LZ4 is added to carquet by util/update_carquet.sh
-set(CARQUET_ENABLE_LZ4 OFF CACHE BOOL "Build the LZ4 codecs of carquet (needs liblz4)")
-if (USE_SYSTEM_ZSTD)
-    add_library(mmseqs_system_zstd STATIC IMPORTED)
-    set_target_properties(mmseqs_system_zstd PROPERTIES IMPORTED_LOCATION "${ZSTD_LIBRARIES}"
-                          INTERFACE_INCLUDE_DIRECTORIES "${ZSTD_INCLUDE_DIRS}")
-    set(CARQUET_ZSTD_TARGET mmseqs_system_zstd CACHE STRING "zstd for carquet (the zstd of MMseqs2)" FORCE)
-else ()
-    set(CARQUET_ZSTD_TARGET libzstd_static CACHE STRING "zstd for carquet (the zstd of MMseqs2)" FORCE)
-endif ()
-include_directories(lib/carquet)
-add_subdirectory(lib/carquet)
-# Turns of carquet's -flto=auto compile option, otherwise some compile settings are set with FORCE
-if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
-    target_compile_options(carquet PRIVATE -fno-lto)
-endif ()
-
 # simde
 include_directories(lib/simde)
 
