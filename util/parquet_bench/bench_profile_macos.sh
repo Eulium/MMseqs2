@@ -363,9 +363,11 @@ if has_step summary; then
             /instructions retired/ {ins = $1} /cycles elapsed/ {cyc = $1} /page reclaims/ {pr = $1}
             / voluntary context switches/ {v = $1} /involuntary context switches/ {iv = $1}
             END {printf "%-10s wall %.2f s user %.1f s sys %.1f s peak rss %.0f MB footprint %.0f MB page reclaims %d ctx switches %d / %d\n", m, e, u, s, r, f, pr, v, iv
-                 if (ins > 0) printf "%-10s instructions %.3e cycles %.3e instructions per cycle %.2f\n", m, ins, cyc, cyc > 0 ? ins / cyc : 0}' "$P/$m.time.txt"
+                 ipc = (cyc > 0) ? ins / cyc : 0
+                 if (ins > 0) printf "%-10s instructions %.3e cycles %.3e instructions per cycle %.2f\n", m, ins, cyc, ipc}' "$P/$m.time.txt"
           awk -v m="$m" 'NR > 2 && NF >= 2 {n++; if (min == "" || $1 < min) min = $1; if ($1 > max) max = $1}
             END {if (n > 1) printf "%-10s %d output files, first finished after %.2f s, last after %.2f s\n", m, n, min, max}' "$P/$m.workers.txt"
+          grep -a "Seconds per parquet file" "$P/$m.log.txt" 2> /dev/null | sed "s/^/$m  /"
         done
         echo '```'
         echo

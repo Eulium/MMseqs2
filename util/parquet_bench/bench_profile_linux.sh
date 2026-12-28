@@ -228,7 +228,7 @@ if has_step profile; then
         perf report -i "$D" --stdio --no-children --sort dso,symbol -g none --percent-limit 0.1 > "$P/$m.perf_flat.txt" 2> /dev/null
         perf report -i "$D" --stdio --children --sort symbol -g none --percent-limit 0.5 > "$P/$m.perf_inclusive.txt" 2> /dev/null
         perf report -i "$D" --stdio --no-children --sort symbol -g caller,0.5,callee --percent-limit 1 > "$P/$m.perf_callchains.txt" 2> /dev/null
-        perf report -i "$D" --stdio --no-children --sort comm,pid,tid -g none > "$P/$m.perf_threads.txt" 2> /dev/null
+        perf report -i "$D" --stdio --no-children --sort tid -g none > "$P/$m.perf_threads.txt" 2>&1
         perf script -i "$D" -F ip,sym,dso 2> /dev/null | fold_stacks | gzip > "$P/$m.folded_stacks.txt.gz"
         # 4. annotated code (source lines and instructions with sample shares) of the mmseqs binary
         timeout 3600 perf annotate -i "$D" --stdio -l -d "$(basename "$bin")" 2> /dev/null | gzip > "$P/$m.perf_annotate.txt.gz"
@@ -346,6 +346,7 @@ if has_step summary; then
             END {printf "%-10s wall %s user %.1f s sys %.1f s peak %.0f MB minor faults %d ctx switches %d / %d\n", m, e, u, s, r, mi, v, iv}' "$P/$m.time.txt"
           awk -v m="$m" 'NR > 2 && NF >= 2 {n++; if (min == "" || $1 < min) min = $1; if ($1 > max) max = $1}
             END {if (n > 1) printf "%-10s %d output files, first finished after %.2f s, last after %.2f s\n", m, n, min, max}' "$P/$m.workers.txt"
+          grep -a "Seconds per parquet file" "$P/$m.log.txt" 2> /dev/null | sed "s/^/$m  /"
           [ -f "$P/$m.perf_stat.txt" ] && grep -E "instructions|cycles|cache-misses|branch-misses|LLC-load-misses|L1-dcache-load-misses" "$P/$m.perf_stat.txt" | sed "s/^/$m  /"
         done
         echo '```'

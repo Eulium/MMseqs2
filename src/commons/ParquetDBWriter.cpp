@@ -18,6 +18,10 @@
 #include <mutex>
 #include <thread>
 #include <unistd.h>
+#include <ctime>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #ifdef OPENMP
 #include <omp.h>
@@ -60,11 +64,13 @@ void ParquetDBWriter::init(const char* resultFile, const std::vector<ColumnSpec>
         const bool statistics = std::find(std::begin(statsColumns), std::end(statsColumns), name) != std::end(statsColumns);
         // bloom filters only on query and target
         const bool bloom = (name == "query" || name == "target");
-        // the entry key column is sorted: delta encoding
-        const bool keyColumnDelta = c == 0 && specs[c].type == COL_INT64
-                                    && (name == "key" || name == "query" || name == "representative");
-        columns.push_back(mmparquet::ColumnSpec(name, types[specs[c].type],
-                                                keyColumnDelta ? mmparquet::ENCODING_DELTA : mmparquet::ENCODING_PLAIN,
+        // Integer columns are delta encoded (DELTA_BINARY_PACKED) before the compression: positions,
+        // lengths and scores need 1 to 2 bytes per value instead of 4 or 8, so the codec sees
+        // less than half of the bytes. Smaller files and less compression time than PLAIN.
+        const ColumnType type = specs[c].type;
+        const bool integer = type != COL_FLOAT && type != COL_DOUBLE && type != COL_STRING;
+        columns.push_back(mmparquet::ColumnSpec(name, types[type],
+                                                integer ? mmparquet::ENCODING_DELTA : mmparquet::ENCODING_PLAIN,
                                                 statistics, bloom));
         columnNames.push_back(name);
         columnTypes.push_back(specs[c].type);
@@ -645,6 +651,21 @@ const char* ParquetDBWriter::columnTypeName(const ColumnType type){
 }
 
 static size_t availableMemory(){
+#ifdef __APPLE__
+    // free, inactive (mostly file cache) and purgeable pages can be used without swapping
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t pageSize = 0;
+    const mach_port_t host = mach_host_self();
+    if (host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS
+        && host_page_size(host, &pageSize) == KERN_SUCCESS) {
+        const size_t pages = static_cast<size_t>(vm.free_count) + static_cast<size_t>(vm.inactive_count)
+                             + static_cast<size_t>(vm.purgeable_count);
+        if (pages > 0) {
+            return pages * static_cast<size_t>(pageSize);
+        }
+    }
+#endif
     // MemAvailable counts reclaimable page cache, unlike free memory
     FILE* fp = fopen("/proc/meminfo", "r");
     if (fp != NULL) {
@@ -659,6 +680,26 @@ static size_t availableMemory(){
         fclose(fp);
     }
     return Util::getTotalSystemMemory() / 2;
+}
+
+static inline double clockSeconds(clockid_t clock){
+    struct timespec ts;
+    return (clock_gettime(clock, &ts) == 0) ? static_cast<double>(ts.tv_sec) + ts.tv_nsec * 1e-9 : 0.0;
+}
+
+// One line with the spread of the workers: every worker writes one file of about the same input
+// size, so the slowest one sets the run time. CPU time well below wall time means that the worker
+// waited (I/O, other load on its core), equal times mean that its core or its memory was slower.
+static void reportWorkers(std::vector<double> wall, std::vector<double> cpu){
+    if (wall.size() < 2) {
+        return;
+    }
+    std::sort(wall.begin(), wall.end());
+    std::sort(cpu.begin(), cpu.end());
+    char buf[160];
+    snprintf(buf, sizeof(buf), "Seconds per parquet file (fastest / median / slowest): wall %.2f / %.2f / %.2f, CPU %.2f / %.2f / %.2f\n",
+             wall.front(), wall[wall.size() / 2], wall.back(), cpu.front(), cpu[cpu.size() / 2], cpu.back());
+    Debug(Debug::INFO) << buf;
 }
 
 static inline size_t entryLength(DBReader<DBKeyType>& reader, size_t id, const char* data){
@@ -769,12 +810,15 @@ void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const int so
     if (mode != SORT_MODE_SPILLSORT) {
         const std::vector<size_t>* order = (mode == SORT_MODE_LINEAR) ? &byOffset : NULL;
         const std::vector<size_t> bounds = splitByBytes(reader, order, files);
+        std::vector<double> wallSeconds(files, 0.0), cpuSeconds(files, 0.0);
 #pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
         for (size_t f = 0; f < files; f++) {
             unsigned int thread_idx = 0;
 #ifdef OPENMP
             thread_idx = static_cast<unsigned int>(omp_get_thread_num());
 #endif
+            const double wallStart = clockSeconds(CLOCK_MONOTONIC);
+            const double cpuStart = clockSeconds(CLOCK_THREAD_CPUTIME_ID);
             ParquetDBWriter w;
             openPart(w, f);
             for (size_t i = bounds[f]; i < bounds[f + 1]; i++) {
@@ -784,7 +828,10 @@ void ParquetDBWriter::writeDbAsParquet(DBReader<DBKeyType>& reader, const int so
                 hooks.writeEntry(w, reader.getDbKey(id), data, entryLength(reader, id, data), thread_idx);
             }
             closePart(w, f);
+            wallSeconds[f] = clockSeconds(CLOCK_MONOTONIC) - wallStart;
+            cpuSeconds[f] = clockSeconds(CLOCK_THREAD_CPUTIME_ID) - cpuStart;
         }
+        reportWorkers(wallSeconds, cpuSeconds);
         return;
     }
 

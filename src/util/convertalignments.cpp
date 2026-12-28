@@ -13,6 +13,7 @@
 #include "NcbiTaxonomy.h"
 #include "MappingReader.h"
 #include "ParquetDBWriter.h"
+#include "HeaderLookup.h"
 
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
@@ -394,6 +395,18 @@ int convertalignments(int argc, const char **argv, const Command &command) {
     };
     std::vector<ThreadBuffers> threadBuffers(localThreads);
 
+    // sequence and header entries are looked up for every alignment: without a search if the keys are 0..N-1
+    KeyLookup qSeqLookup, qHeaderLookup, tSeqLookup, tHeaderLookup;
+    qSeqLookup.init(qDbr.sequenceReader, par.threads);
+    qHeaderLookup.init(qDbrHeader.sequenceReader, par.threads);
+    if (sameDB) {
+        tSeqLookup = qSeqLookup;
+        tHeaderLookup = qHeaderLookup;
+    } else {
+        tSeqLookup.init(tDbr->sequenceReader, par.threads);
+        tHeaderLookup.init(tDbrHeader->sequenceReader, par.threads);
+    }
+
     // all output of one alignment entry: text into the result buffer, or rows into parquetWriter (parquet format)
     auto processEntry = [&](const DBKeyType queryKey, char *data, const unsigned int thread_idx, ParquetDBWriter *parquetWriter) {
             ThreadBuffers& tb = threadBuffers[thread_idx];
@@ -409,7 +422,7 @@ int convertalignments(int argc, const char **argv, const Command &command) {
             size_t querySeqLen = 0;
             queryProfData.clear();
             if (needSequenceDB) {
-                size_t qId = qDbr.sequenceReader->getId(queryKey);
+                size_t qId = qSeqLookup.getId(queryKey);
                 querySeqData = qDbr.sequenceReader->getData(qId, thread_idx);
                 querySeqLen = qDbr.sequenceReader->getSeqLen(qId);
                 if (queryProfile) {
@@ -418,7 +431,7 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                 }
             }
 
-            size_t qHeaderId = qDbrHeader.sequenceReader->getId(queryKey);
+            size_t qHeaderId = qHeaderLookup.getId(queryKey);
             const char *qHeader = qDbrHeader.sequenceReader->getData(qHeaderId, thread_idx);
             size_t qHeaderLen = qDbrHeader.sequenceReader->getSeqLen(qHeaderId);
             std::string queryId = Util::parseFastaHeader(qHeader);
@@ -450,10 +463,11 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                     missingBacktraceError(par);
                 }
 
-                size_t tHeaderId = tDbrHeader->sequenceReader->getId(res.dbKey);
+                size_t tHeaderId = tHeaderLookup.getId(res.dbKey);
                 const char *tHeader = tDbrHeader->sequenceReader->getData(tHeaderId, thread_idx);
                 size_t tHeaderLen = tDbrHeader->sequenceReader->getSeqLen(tHeaderId);
-                std::string targetId = Util::parseFastaHeader(tHeader);
+                const HeaderId targetHeaderId = parseFastaHeaderId(tHeader);
+                std::string targetId(targetHeaderId.data, targetHeaderId.length);
 
                 unsigned int gapOpenCount = 0;
                 unsigned int alnLen = res.alnLength;
@@ -521,7 +535,7 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                                 }
                             }
                             if (needSequenceDB) {
-                                size_t tId = tDbr->sequenceReader->getId(res.dbKey);
+                                size_t tId = tSeqLookup.getId(res.dbKey);
                                 targetSeqData = tDbr->sequenceReader->getData(tId, thread_idx);
                                 if (targetProfile) {
                                     size_t targetEntryLen = tDbr->sequenceReader->getEntryLen(tId);
@@ -1021,7 +1035,7 @@ int convertalignments(int argc, const char **argv, const Command &command) {
                                                (isTranslatedSearch == true && queryNucs == true), translateNucl);
                         }
                         result.append("\", \"dbAln\": \"");
-                        size_t tId = tDbr->sequenceReader->getId(res.dbKey);
+                        size_t tId = tSeqLookup.getId(res.dbKey);
                         char* targetSeqData = tDbr->sequenceReader->getData(tId, thread_idx);
                         if (targetProfile) {
                             size_t targetEntryLen = tDbr->sequenceReader->getEntryLen(tId);

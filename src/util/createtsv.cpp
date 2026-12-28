@@ -6,6 +6,7 @@
 #include "IndexReader.h"
 #include "FileUtil.h"
 #include "ParquetDBWriter.h"
+#include "HeaderLookup.h"
 
 #ifdef OPENMP
 #include <omp.h>
@@ -156,12 +157,25 @@ int createtsv(int argc, const char **argv, const Command &command) {
 
     const size_t targetColumn = (par.targetTsvColumn == 0) ? SIZE_T_MAX :  par.targetTsvColumn - 1;
 
+    // header entries are looked up for every row: without a search if the keys are 0..N-1
+    KeyLookup queryLookup, targetLookup;
+    if (needSET == false) {
+        queryLookup.init(queryDB, par.threads);
+        if (hasTargetDB) {
+            if (sameDB) {
+                targetLookup = queryLookup;
+            } else {
+                targetLookup.init(targetDB, par.threads);
+            }
+        }
+    }
+
     auto processEntry = [&](const DBKeyType queryKey, char *data, const size_t len, const unsigned int thread_idx,
                             std::string &outputBuffer, char *dbKey, const char **columnPointer, ParquetDBWriter *parquetWriter) {
             size_t queryIndex = 0;
             char *headerData = NULL;
             if(needSET == false) {
-                queryIndex = queryDB->getId(queryKey);
+                queryIndex = queryLookup.getId(queryKey);
                 headerData = queryDB->getData(queryIndex, thread_idx);
                 if (headerData == NULL) {
                     Debug(Debug::WARNING) << "Invalid header entry in query " << queryKey << "!\n";
@@ -201,9 +215,10 @@ int createtsv(int argc, const char **argv, const Command &command) {
                     targetAccession = "";
                 } else if (hasTargetDB) {
                     DBKeyType targetKey = Util::fast_atoi<DBKeyType>(dbKey);
-                    size_t targetIndex = targetDB->getId(targetKey);
+                    size_t targetIndex = 0;
                     char *targetData;
                     if(needSET == false) {
+                        targetIndex = targetLookup.getId(targetKey);
                         targetData = targetDB->getData(targetIndex, thread_idx);
                         if (targetData == NULL) {
                             Debug(Debug::WARNING) << "Invalid header entry in query " << queryKey << " and target " << targetKey << "!\n";
@@ -265,6 +280,42 @@ int createtsv(int argc, const char **argv, const Command &command) {
             return true;
     };
 
+    // Parquet rows of the usual result layout (target key in the first column, names from the
+    // header databases): the same rows as processEntry, written without building strings.
+    const bool directRows = parquetOut && lineBased && needSET == false && hasTargetDB && targetColumn == 0
+                            && par.firstSeqRepr == false;
+    auto processEntryDirect = [&](const DBKeyType queryKey, char *data, const unsigned int thread_idx, ParquetDBWriter &writer) {
+        const size_t queryIndex = queryLookup.getId(queryKey);
+        const char *queryHeader = queryDB->getData(queryIndex, thread_idx);
+        if (queryHeader == NULL) {
+            Debug(Debug::WARNING) << "Invalid header entry in query " << queryKey << "!\n";
+            return;
+        }
+        const HeaderId query = parseFastaHeaderId(queryHeader);
+        while (*data != '\0') {
+            char *nextLine = Util::skipLine(data);
+            const char *keyStart = data + Util::skipWhitespace(data);
+            const size_t keyLength = Util::skipNoneWhitespace(keyStart);
+            const DBKeyType targetKey = Util::fast_atoi<DBKeyType>(keyStart);
+            const size_t targetIndex = targetLookup.getId(targetKey);
+            const char *targetHeader = targetDB->getData(targetIndex, thread_idx);
+            if (targetHeader == NULL) {
+                Debug(Debug::WARNING) << "Invalid header entry in query " << queryKey << " and target " << targetKey << "!\n";
+                data = nextLine;
+                continue;
+            }
+            const HeaderId target = parseFastaHeaderId(targetHeader);
+            writer.writeCell(query.data, query.length, 0);
+            writer.writeCell(target.data, target.length, 1);
+            const char *lineEnd = nextLine - 1;
+            const char *rest = data + keyLength;
+            rest = (rest < lineEnd) ? rest + 1 : lineEnd;
+            writer.writeFields(rest, lineEnd, 2, queryKey);
+            writer.endRow();
+            data = nextLine;
+        }
+    };
+
     if (parquetOut) {
         const ParquetDBWriter::LineLayout layout = lineBased ? ParquetDBWriter::detectLineLayout(*reader) : ParquetDBWriter::LineLayout();
         const std::vector<ParquetDBWriter::ColumnSpec> columns = parquetColumns(resultDbtype, layout, targetColumn, hasTargetDB);
@@ -288,6 +339,10 @@ int createtsv(int argc, const char **argv, const Command &command) {
             writer.init(file.c_str(), columns);
         };
         hooks.writeEntry = [&](ParquetDBWriter &writer, DBKeyType key, char *data, size_t len, unsigned int thread_idx) {
+            if (directRows) {
+                processEntryDirect(key, data, thread_idx, writer);
+                return;
+            }
             ThreadBuffers &b = buffers[thread_idx];
             processEntry(key, data, len, thread_idx, b.outputBuffer, b.dbKey.data(), b.columnPointer, &writer);
         };
